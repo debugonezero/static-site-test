@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SoC Hardware Inspector</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #050505; color: #a1a1aa; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+        .stat-card { background: rgba(24, 24, 27, 0.5); border: 1px solid rgba(63, 63, 70, 0.3); padding: 1.25rem; border-radius: 0.75rem; }
+        .label { font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.1em; color: #71717a; font-weight: 800; margin-bottom: 0.25rem; }
+        .value { color: #f4f4f5; font-size: 1.125rem; font-weight: 900; }
+        .feature-tag { font-size: 0.65rem; font-weight: 800; padding: 0.125rem 0.5rem; border-radius: 9999px; border-width: 1px; }
+        .enabled { background-color: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.2); color: #10b981; }
+        .disabled { background-color: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.2); color: #ef4444; }
+        .btn-export { background: #27272a; color: #f4f4f5; font-size: 10px; font-weight: 800; padding: 0.5rem 1rem; border-radius: 0.375rem; border: 1px solid #3f3f46; transition: all 0.2s; }
+        .btn-export:active { transform: scale(0.98); background: #3f3f46; }
+    </style>
+</head>
+<body class="p-6 md:p-12">
+    <div id="app" class="max-w-3xl mx-auto space-y-6">
+        <header class="border-b border-zinc-800 pb-6 flex justify-between items-end">
+            <div>
+                <h1 class="text-white text-xl font-black tracking-tighter">HARDWARE_PROBE_v1.2</h1>
+                <p id="status-text" class="text-zinc-500 text-[10px] uppercase tracking-widest mt-1">Initializing WebGPU Interface...</p>
+            </div>
+            <button id="export-btn" class="hidden btn-export uppercase tracking-widest">Copy JSON Report</button>
+        </header>
+
+        <div id="toast" class="hidden fixed top-6 right-6 bg-emerald-500 text-black px-4 py-2 rounded text-[10px] font-black uppercase tracking-widest shadow-2xl z-50">Report Copied</div>
+
+        <div id="error-box" class="hidden p-4 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500 text-xs"></div>
+
+        <div id="results" class="hidden space-y-6">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="stat-card">
+                    <div class="label">SoC Architecture / ISA</div>
+                    <div id="arch-val" class="value text-indigo-400">---</div>
+                    <div id="vendor-val" class="text-[10px] mt-1 text-zinc-500 uppercase">---</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Memory Architecture (SMA)</div>
+                    <div id="sma-val" class="value">---</div>
+                    <div class="text-[10px] mt-1 text-zinc-500 uppercase">Unified CPU/GPU Address Space</div>
+                </div>
+            </div>
+
+            <div class="stat-card">
+                <div class="label border-b border-zinc-800 pb-2 mb-4">Compute Tiling & Workgroup Limits</div>
+                <div class="grid grid-cols-2 gap-y-6 gap-x-4">
+                    <div>
+                        <div class="label">Max Invocations</div>
+                        <div id="invoc-val" class="value text-sm">---</div>
+                    </div>
+                    <div>
+                        <div class="label">Tiling Hint</div>
+                        <div id="hint-val" class="value text-sm">---</div>
+                    </div>
+                    <div>
+                        <div class="label">Workgroup Size (X, Y, Z)</div>
+                        <div id="wg-size-val" class="value text-sm">---</div>
+                    </div>
+                    <div>
+                        <div class="label">Max Grid Dispatch</div>
+                        <div id="grid-val" class="value text-sm">---</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="stat-card">
+                    <div class="label mb-3">Supported DTypes / Flags</div>
+                    <div id="feature-list" class="flex flex-wrap gap-2"></div>
+                </div>
+                <div class="stat-card">
+                    <div class="label mb-3">Buffer Bindings</div>
+                    <div class="space-y-2">
+                        <div class="flex justify-between items-center">
+                            <span class="text-[10px] font-bold uppercase">Max Storage</span>
+                            <span id="storage-val" class="text-xs text-white">---</span>
+                        </div>
+                        <div class="flex justify-between items-center">
+                            <span class="text-[10px] font-bold uppercase">Max Uniform</span>
+                            <span id="uniform-val" class="text-xs text-white">---</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let lastReport = null;
+
+        async function probe() {
+            const statusEl = document.getElementById('status-text');
+            const errorEl = document.getElementById('error-box');
+            const resultsEl = document.getElementById('results');
+            const exportBtn = document.getElementById('export-btn');
+
+            if (!navigator.gpu) {
+                errorEl.textContent = "WebGPU not detected. Check browser compatibility or feature flags.";
+                errorEl.classList.remove('hidden');
+                statusEl.textContent = "Interface Failure";
+                return;
+            }
+
+            try {
+                const adapter = await navigator.gpu.requestAdapter();
+                if (!adapter) throw new Error("No GPU adapter found.");
+
+                const info = adapter.info || {};
+                const limits = adapter.limits;
+                const features = Array.from(adapter.features);
+
+                resultsEl.classList.remove('hidden');
+                exportBtn.classList.remove('hidden');
+                statusEl.textContent = "Analysis Complete";
+
+                // Mapping UI
+                document.getElementById('arch-val').textContent = info.architecture || "Apple Silicon / ARM";
+                document.getElementById('vendor-val').textContent = info.vendor || "Apple Inc.";
+
+                const vendor = (info.vendor || "apple").toLowerCase();
+                const arch = (info.architecture || "m-series").toLowerCase();
+                const isUnified = vendor.includes('apple') || vendor.includes('arm') || arch.includes('m');
+                
+                const smaEl = document.getElementById('sma-val');
+                smaEl.textContent = isUnified ? "UMA / SMA" : "Discrete";
+                smaEl.className = `value ${isUnified ? 'text-emerald-400' : 'text-amber-400'}`;
+
+                document.getElementById('invoc-val').textContent = limits.maxComputeInvocationsPerWorkgroup;
+                document.getElementById('wg-size-val').textContent = `${limits.maxComputeWorkgroupSizeX}, ${limits.maxComputeWorkgroupSizeY}, ${limits.maxComputeWorkgroupSizeZ}`;
+                document.getElementById('grid-val').textContent = limits.maxComputeWorkgroupsPerDimension;
+                document.getElementById('hint-val').textContent = limits.maxComputeWorkgroupSizeX >= 1024 ? "Wide-SIMD" : "Narrow-SIMD";
+
+                document.getElementById('storage-val').textContent = (limits.maxStorageBufferBindingSize / 1024 / 1024).toFixed(2) + " MB";
+                document.getElementById('uniform-val').textContent = (limits.maxUniformBufferBindingSize / 1024).toFixed(2) + " KB";
+
+                const featContainer = document.getElementById('feature-list');
+                const checks = [
+                    { name: 'shader-f16', label: 'f16' },
+                    { name: 'bgra8unorm-storage', label: 'bgra8' },
+                    { name: 'timestamp-query', label: 'ts-query' },
+                    { name: 'indirect-first-instance', label: 'indirect' }
+                ];
+
+                featContainer.innerHTML = `<span class="feature-tag enabled">f32</span>`;
+                checks.forEach(f => {
+                    const has = features.includes(f.name);
+                    featContainer.innerHTML += `<span class="feature-tag ${has ? 'enabled' : 'disabled'}">${f.label}</span>`;
+                });
+
+                // Prepare JSON for export
+                lastReport = {
+                    timestamp: new Date().toISOString(),
+                    adapterInfo: {
+                        vendor: info.vendor,
+                        architecture: info.architecture,
+                        device: info.device,
+                        description: info.description
+                    },
+                    isUnifiedMemory: isUnified,
+                    features: features,
+                    limits: {}
+                };
+                
+                // Copy all limits to report
+                for (let key in limits) {
+                    lastReport.limits[key] = limits[key];
+                }
+
+            } catch (e) {
+                errorEl.textContent = e.message;
+                errorEl.classList.remove('hidden');
+                statusEl.textContent = "Analysis Failed";
+            }
+        }
+
+        document.getElementById('export-btn').addEventListener('click', () => {
+            if (!lastReport) return;
+            const json = JSON.stringify(lastReport, null, 2);
+            
+            // Clipboard fallback
+            const textArea = document.createElement("textarea");
+            textArea.value = json;
+            document.body.appendChild(textArea);
+            textArea.select();
+            try {
+                document.execCommand('copy');
+                showToast();
+            } catch (err) {
+                console.error('Copy failed', err);
+            }
+            document.body.removeChild(textArea);
+        });
+
+        function showToast() {
+            const toast = document.getElementById('toast');
+            toast.classList.remove('hidden');
+            setTimeout(() => toast.classList.add('hidden'), 2000);
+        }
+
+        window.onload = probe;
+    </script>
+</body>
+</html>
